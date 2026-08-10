@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -60,6 +61,26 @@ DEFAULT_STATE_EVIDENCE_KIND: dict[str, str] = {
     "participants": "scheduled_external",
 }
 
+STATE_LABELS: dict[str, str] = {
+    "current_location": "当前位置",
+    "current_activity": "当前活动",
+    "current_goal": "当前目标",
+    "current_commitments": "当前承诺",
+    "relationship_stage": "关系阶段",
+    "emotion": "情绪",
+    "physical_state": "身体状态",
+    "body_identity": "身体身份",
+    "current_body": "身体身份",
+    "soul_identity": "灵魂身份",
+    "schedule": "日程",
+    "outfit": "穿搭",
+    "participants": "共同参与者",
+}
+
+STATE_KEY_ALIASES: dict[str, str] = {
+    "current_body": "body_identity",
+}
+
 VALID_STATE_EVIDENCE_KINDS = frozenset(
     {
         "observed_external",
@@ -71,6 +92,21 @@ VALID_STATE_EVIDENCE_KINDS = frozenset(
         "unknown",
     }
 )
+
+
+class StateConflictError(RuntimeError):
+    """Raised when an editor tries to revise a stale Current State version."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        current_id: int = 0,
+        current_version: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.current_id = int(current_id or 0)
+        self.current_version = int(current_version or 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,9 +189,6 @@ class ExtendedCurrentStateStore:
                     UNIQUE(worldline_id, scope_id, subject_id, state_key, version),
                     UNIQUE(transition_event_id, state_key)
                 );
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_current_states_one_open
-                ON current_states(worldline_id, scope_id, subject_id, state_key)
-                WHERE closed_at = 0;
                 CREATE INDEX IF NOT EXISTS idx_current_states_snapshot
                 ON current_states(worldline_id, scope_id, subject_id, effective_from, closed_at);
                 CREATE INDEX IF NOT EXISTS idx_current_states_source
@@ -189,10 +222,13 @@ class ExtendedCurrentStateStore:
                     source_type TEXT NOT NULL,
                     source_id TEXT NOT NULL DEFAULT '',
                     reason TEXT NOT NULL DEFAULT '',
+                    base_state_id INTEGER DEFAULT NULL,
+                    request_hash TEXT NOT NULL DEFAULT '',
                     occurred_at INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
                     FOREIGN KEY(from_state_id) REFERENCES current_states(id),
-                    FOREIGN KEY(to_state_id) REFERENCES current_states(id)
+                    FOREIGN KEY(to_state_id) REFERENCES current_states(id),
+                    FOREIGN KEY(base_state_id) REFERENCES current_states(id)
                 );
                 """
             )
@@ -265,6 +301,148 @@ class ExtendedCurrentStateStore:
                 ON current_states(worldline_id, visibility, owner_id, effective_from, closed_at)
                 """
             )
+            transition_columns = {
+                str(row[1])
+                for row in connection.execute(
+                    "PRAGMA table_info(state_transition_events)"
+                )
+            }
+            if "base_state_id" not in transition_columns:
+                connection.execute(
+                    "ALTER TABLE state_transition_events ADD COLUMN base_state_id INTEGER DEFAULT NULL"
+                )
+            if "request_hash" not in transition_columns:
+                connection.execute(
+                    "ALTER TABLE state_transition_events "
+                    "ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute("DROP INDEX IF EXISTS idx_current_states_one_open")
+            connection.execute("DROP INDEX IF EXISTS idx_current_states_version_unique")
+            self._migrate_state_key_aliases(connection)
+            self._repair_legacy_state_versions(connection)
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_current_states_one_open
+                ON current_states(worldline_id, scope_id, subject_id, state_key)
+                WHERE closed_at = 0
+                """
+            )
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_current_states_version_unique
+                ON current_states(worldline_id, scope_id, subject_id, state_key, version)
+                """
+            )
+
+    @staticmethod
+    def _migrate_state_key_aliases(connection: sqlite3.Connection) -> None:
+        """Canonicalize legacy keys without colliding with existing versions."""
+
+        for alias, canonical in STATE_KEY_ALIASES.items():
+            identities = connection.execute(
+                """
+                SELECT DISTINCT worldline_id,scope_id,subject_id
+                FROM current_states WHERE state_key IN (?,?)
+                """,
+                (alias, canonical),
+            ).fetchall()
+            for identity in identities:
+                key = tuple(identity)
+                rows = connection.execute(
+                    """
+                    SELECT id FROM current_states
+                    WHERE worldline_id=? AND scope_id=? AND subject_id=?
+                      AND state_key IN (?,?)
+                    """,
+                    (*key, alias, canonical),
+                ).fetchall()
+                alias_exists = connection.execute(
+                    """
+                    SELECT 1 FROM current_states
+                    WHERE worldline_id=? AND scope_id=? AND subject_id=? AND state_key=?
+                    LIMIT 1
+                    """,
+                    (*key, alias),
+                ).fetchone()
+                if alias_exists is None:
+                    continue
+                # Free every positive version before the two streams are joined.
+                for row in rows:
+                    connection.execute(
+                        "UPDATE current_states SET version=? WHERE id=?",
+                        (-int(row["id"]), int(row["id"])),
+                    )
+                connection.execute(
+                    """
+                    UPDATE current_states SET state_key=?
+                    WHERE worldline_id=? AND scope_id=? AND subject_id=?
+                      AND state_key=?
+                    """,
+                    (canonical, *key, alias),
+                )
+                connection.execute(
+                    """
+                    UPDATE state_transition_events SET state_key=?
+                    WHERE worldline_id=? AND scope_id=? AND subject_id=?
+                      AND state_key=?
+                    """,
+                    (canonical, *key, alias),
+                )
+
+    @staticmethod
+    def _repair_legacy_state_versions(connection: sqlite3.Connection) -> None:
+        """Rebuild contiguous version chains before enforcing unique indexes."""
+
+        identities = connection.execute(
+            """
+            SELECT worldline_id, scope_id, subject_id, state_key
+            FROM current_states
+            GROUP BY worldline_id, scope_id, subject_id, state_key
+            """
+        ).fetchall()
+        for identity in identities:
+            key = tuple(identity)
+            rows = connection.execute(
+                """
+                SELECT id, effective_from, closed_at, version, supersedes_id
+                FROM current_states
+                WHERE worldline_id=? AND scope_id=? AND subject_id=? AND state_key=?
+                ORDER BY effective_from ASC, created_at ASC, id ASC
+                """,
+                key,
+            ).fetchall()
+            # Temporarily move every version out of the positive namespace so
+            # legacy duplicates cannot trip the table-level UNIQUE constraint.
+            for row in rows:
+                connection.execute(
+                    "UPDATE current_states SET version=? WHERE id=?",
+                    (-int(row["id"]), int(row["id"])),
+                )
+            previous_id = 0
+            for index, row in enumerate(rows):
+                next_start = (
+                    int(rows[index + 1]["effective_from"] or 0)
+                    if index + 1 < len(rows)
+                    else 0
+                )
+                closed_at = int(row["closed_at"] or 0)
+                if next_start and (
+                    closed_at == 0
+                    or closed_at > next_start
+                    or closed_at < int(row["effective_from"] or 0)
+                ):
+                    closed_at = max(int(row["effective_from"] or 0), next_start)
+                connection.execute(
+                    "UPDATE current_states SET version=?,supersedes_id=?,closed_at=? "
+                    "WHERE id=?",
+                    (
+                        index + 1,
+                        previous_id or None,
+                        closed_at,
+                        int(row["id"]),
+                    ),
+                )
+                previous_id = int(row["id"])
 
     @staticmethod
     def _clean(value: Any) -> str:
@@ -322,11 +500,17 @@ class ExtendedCurrentStateStore:
         known_by: Iterable[str] = (),
         knowledge_kind: str = "witnessed",
         can_reshare: bool = False,
+        expected_current_id: int | None = None,
+        expected_current_version: int | None = None,
+        force_new_version: bool = False,
+        base_state_id: int | None = None,
+        inherit_knowledge_from_id: int | None = None,
     ) -> CurrentStateRecord:
         worldline_id = self._clean(worldline_id) or "default"
         scope_id = self._clean(scope_id)
         subject_id = self._clean(subject_id)
         state_key = self._clean(state_key)
+        state_key = STATE_KEY_ALIASES.get(state_key, state_key)
         source_type = self._clean(source_type)
         transition_event_id = self._clean(transition_event_id)
         visibility = self._clean(
@@ -348,6 +532,11 @@ class ExtendedCurrentStateStore:
         if evidence_kind not in VALID_STATE_EVIDENCE_KINDS:
             raise ValueError(f"unknown evidence_kind: {evidence_kind}")
 
+        requested_effective_from = (
+            None if effective_from is None else int(effective_from)
+        )
+        requested_expires_at = None if expires_at is None else int(expires_at)
+        requested_ttl_seconds = None if ttl_seconds is None else int(ttl_seconds)
         now = int(time.time())
         start = int(effective_from if effective_from is not None else now)
         if expires_at is None:
@@ -359,15 +548,104 @@ class ExtendedCurrentStateStore:
             raise ValueError("expires_at must be greater than effective_from")
         confidence = max(0.0, min(1.0, float(confidence)))
         value_json = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        source_id = self._clean(source_id)
+        reason = self._clean(reason)
+        persona_fingerprint = self._clean(persona_fingerprint)
+        knowledge_kind = self._clean(knowledge_kind) or "witnessed"
+        known_by = tuple(
+            sorted({self._clean(item) for item in known_by if self._clean(item)})
+        )
+        request_payload = {
+            "worldline_id": worldline_id,
+            "scope_id": scope_id,
+            "subject_id": subject_id,
+            "state_key": state_key,
+            "value_json": value_json,
+            "effective_from": requested_effective_from,
+            "expires_at": requested_expires_at,
+            "ttl_seconds": requested_ttl_seconds,
+            "source_type": source_type,
+            "source_id": source_id,
+            "confidence": confidence,
+            "reason": reason,
+            "persona_fingerprint": persona_fingerprint,
+            "visibility": visibility,
+            "owner_id": owner_id,
+            "evidence_kind": evidence_kind,
+            "known_by": known_by,
+            "knowledge_kind": knowledge_kind,
+            "can_reshare": bool(can_reshare),
+            "expected_current_id": expected_current_id,
+            "expected_current_version": expected_current_version,
+            "force_new_version": bool(force_new_version),
+            "base_state_id": base_state_id,
+            "inherit_knowledge_from_id": inherit_knowledge_from_id,
+        }
+        request_hash = hashlib.sha256(
+            json.dumps(
+                request_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
 
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            existing = connection.execute(
-                "SELECT * FROM current_states WHERE transition_event_id=? AND state_key=?",
-                (transition_event_id, state_key),
+            existing_event = connection.execute(
+                "SELECT * FROM state_transition_events WHERE transition_event_id=?",
+                (transition_event_id,),
             ).fetchone()
+            existing = None
+            if existing_event is not None:
+                existing = connection.execute(
+                    "SELECT * FROM current_states WHERE id=?",
+                    (int(existing_event["to_state_id"]),),
+                ).fetchone()
+            if existing is None:
+                existing = connection.execute(
+                    "SELECT * FROM current_states "
+                    "WHERE transition_event_id=? AND state_key=?",
+                    (transition_event_id, state_key),
+                ).fetchone()
             if existing is not None:
                 record = self._decode(existing)
+                if (
+                    record.worldline_id != worldline_id
+                    or record.scope_id != scope_id
+                    or record.subject_id != subject_id
+                    or record.state_key != state_key
+                ):
+                    raise StateConflictError(
+                        "transition_event_id 已被另一条状态使用",
+                        current_id=record.id,
+                        current_version=record.version,
+                    )
+                stored_hash = (
+                    str(existing_event["request_hash"] or "")
+                    if existing_event is not None
+                    and "request_hash" in existing_event.keys()
+                    else ""
+                )
+                payload_mismatch = stored_hash and stored_hash != request_hash
+                legacy_mismatch = not stored_hash and (
+                    existing["value_json"] != value_json
+                    or record.visibility != visibility
+                    or record.owner_id != owner_id
+                    or record.evidence_kind != evidence_kind
+                    or record.effective_from != start
+                    or record.expires_at != end
+                    or record.source_type != source_type
+                    or record.source_id != source_id
+                    or record.persona_fingerprint != persona_fingerprint
+                    or abs(record.confidence - confidence) > 1e-9
+                )
+                if payload_mismatch or legacy_mismatch:
+                    raise StateConflictError(
+                        "同一 transition_event_id 的载荷不一致",
+                        current_id=record.id,
+                        current_version=record.version,
+                    )
                 self._grant_knowledge_rows(
                     connection,
                     state_id=record.id,
@@ -389,15 +667,92 @@ class ExtendedCurrentStateStore:
                 """,
                 (worldline_id, scope_id, subject_id, state_key),
             ).fetchone()
+            for reference_name, reference_id in (
+                ("base_state_id", base_state_id),
+                ("inherit_knowledge_from_id", inherit_knowledge_from_id),
+            ):
+                if not reference_id:
+                    continue
+                reference = connection.execute(
+                    "SELECT worldline_id,scope_id,subject_id,state_key "
+                    "FROM current_states WHERE id=?",
+                    (int(reference_id),),
+                ).fetchone()
+                if reference is None:
+                    raise ValueError(f"unknown {reference_name}: {reference_id}")
+                if (
+                    str(reference["worldline_id"]) != worldline_id
+                    or str(reference["scope_id"]) != scope_id
+                    or str(reference["subject_id"]) != subject_id
+                    or str(reference["state_key"]) != state_key
+                ):
+                    raise ValueError(
+                        f"{reference_name} does not belong to the requested state stream"
+                    )
+            current_id = int(previous["id"]) if previous is not None else 0
+            current_version = int(previous["version"]) if previous is not None else 0
             if (
-                previous is not None
+                expected_current_id is not None
+                and current_id != int(expected_current_id)
+            ):
+                raise StateConflictError(
+                    "状态已被其他事件更新，请刷新后重试",
+                    current_id=current_id,
+                    current_version=current_version,
+                )
+            if (
+                expected_current_version is not None
+                and current_version != int(expected_current_version)
+            ):
+                raise StateConflictError(
+                    "状态版本已变化，请刷新后重试",
+                    current_id=current_id,
+                    current_version=current_version,
+                )
+            if previous is not None and start < int(previous["effective_from"]):
+                raise StateConflictError(
+                    "迟到的状态事件不能覆盖更新的当前状态",
+                    current_id=current_id,
+                    current_version=current_version,
+                )
+            if (
+                not force_new_version
+                and previous is not None
                 and previous["value_json"] == value_json
                 and int(previous["expires_at"]) == end
                 and str(previous["visibility"] or "private") == visibility
                 and str(previous["owner_id"] or previous["subject_id"]) == owner_id
                 and str(previous["evidence_kind"] or "unknown") == evidence_kind
+                and str(previous["source_type"] or "") == source_type
+                and abs(float(previous["confidence"] or 0.0) - confidence) <= 1e-9
             ):
                 record = self._decode(previous)
+                connection.execute(
+                    """
+                    INSERT INTO state_transition_events(
+                        transition_event_id, worldline_id, scope_id, subject_id,
+                        state_key, from_state_id, to_state_id, source_type,
+                        source_id, reason, base_state_id, request_hash,
+                        occurred_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        transition_event_id,
+                        worldline_id,
+                        scope_id,
+                        subject_id,
+                        state_key,
+                        record.id,
+                        record.id,
+                        source_type,
+                        self._clean(source_id),
+                        self._clean(reason) or "no_state_change",
+                        int(base_state_id) if base_state_id else record.id,
+                        request_hash,
+                        start,
+                        now,
+                    ),
+                )
                 self._grant_knowledge_rows(
                     connection,
                     state_id=record.id,
@@ -463,8 +818,9 @@ class ExtendedCurrentStateStore:
                 INSERT INTO state_transition_events(
                     transition_event_id, worldline_id, scope_id, subject_id,
                     state_key, from_state_id, to_state_id, source_type,
-                    source_id, reason, occurred_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_id, reason, base_state_id, request_hash,
+                    occurred_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     transition_event_id,
@@ -477,6 +833,8 @@ class ExtendedCurrentStateStore:
                     source_type,
                     self._clean(source_id),
                     self._clean(reason),
+                    int(base_state_id) if base_state_id else None,
+                    request_hash,
                     start,
                     now,
                 ),
@@ -484,6 +842,17 @@ class ExtendedCurrentStateStore:
             row = connection.execute(
                 "SELECT * FROM current_states WHERE id=?", (state_id,)
             ).fetchone()
+            if inherit_knowledge_from_id:
+                self._copy_knowledge_rows(
+                    connection,
+                    source_state_id=int(inherit_knowledge_from_id),
+                    target_state_id=state_id,
+                    worldline_id=worldline_id,
+                    scope_id=scope_id,
+                    subject_id=subject_id,
+                    state_key=state_key,
+                    now=now,
+                )
             self._grant_knowledge_rows(
                 connection,
                 state_id=state_id,
@@ -498,6 +867,48 @@ class ExtendedCurrentStateStore:
         if row is None:  # pragma: no cover - guarded by transaction
             raise RuntimeError("state insert did not return a row")
         return self._decode(row)
+
+    @classmethod
+    def _copy_knowledge_rows(
+        cls,
+        connection: sqlite3.Connection,
+        *,
+        source_state_id: int,
+        target_state_id: int,
+        worldline_id: str,
+        scope_id: str,
+        subject_id: str,
+        state_key: str,
+        now: int,
+    ) -> None:
+        source = connection.execute(
+            "SELECT worldline_id,scope_id,subject_id,state_key "
+            "FROM current_states WHERE id=?",
+            (int(source_state_id),),
+        ).fetchone()
+        if source is None:
+            raise ValueError(f"unknown knowledge source state_id: {source_state_id}")
+        if (
+            str(source["worldline_id"]) != worldline_id
+            or str(source["scope_id"]) != scope_id
+            or str(source["subject_id"]) != subject_id
+            or str(source["state_key"]) != state_key
+        ):
+            raise ValueError("knowledge source does not belong to the requested state stream")
+        connection.execute(
+            """
+            INSERT INTO state_knowledge(
+                state_id, knower_id, knowledge_kind, learned_at,
+                source_event_id, confidence, can_reshare, created_at, updated_at
+            )
+            SELECT ?, knower_id, knowledge_kind, learned_at,
+                   source_event_id, confidence, can_reshare, ?, ?
+            FROM state_knowledge
+            WHERE state_id=?
+            ON CONFLICT(state_id, knower_id) DO NOTHING
+            """,
+            (int(target_state_id), int(now), int(now), int(source_state_id)),
+        )
 
     @classmethod
     def _grant_knowledge_rows(
@@ -632,6 +1043,9 @@ class ExtendedCurrentStateStore:
                 )
                 SELECT
                     cs.*,
+                    ste.reason AS transition_reason,
+                    ste.occurred_at AS transition_occurred_at,
+                    ste.base_state_id AS transition_base_state_id,
                     sk.knower_id AS knowledge_knower_id,
                     sk.knowledge_kind AS knowledge_kind,
                     sk.learned_at AS knowledge_learned_at,
@@ -639,6 +1053,8 @@ class ExtendedCurrentStateStore:
                     sk.confidence AS knowledge_confidence,
                     sk.can_reshare AS knowledge_can_reshare
                 FROM selected_states AS cs
+                LEFT JOIN state_transition_events AS ste
+                       ON ste.transition_event_id=cs.transition_event_id
                 LEFT JOIN state_knowledge AS sk ON sk.state_id=cs.id
                 ORDER BY cs.effective_from DESC, cs.version DESC, cs.id DESC,
                          sk.learned_at ASC, sk.knower_id ASC
@@ -663,6 +1079,13 @@ class ExtendedCurrentStateStore:
                     and (record.expires_at == 0 or record.expires_at > now)
                 )
                 item["knowers"] = []
+                item["transition_reason"] = str(row["transition_reason"] or "")
+                item["transition_occurred_at"] = int(
+                    row["transition_occurred_at"] or 0
+                )
+                item["transition_base_state_id"] = int(
+                    row["transition_base_state_id"] or 0
+                )
                 result_by_id[state_id] = item
                 ordered_ids.append(state_id)
             knower_id = str(row["knowledge_knower_id"] or "")
@@ -741,6 +1164,7 @@ class ExtendedCurrentStateStore:
         parameters: list[Any] = [worldline_id or "default", scope_id, subject_id]
         where = "worldline_id=? AND scope_id=? AND subject_id=?"
         if state_key:
+            state_key = STATE_KEY_ALIASES.get(self._clean(state_key), self._clean(state_key))
             where += " AND state_key=?"
             parameters.append(state_key)
         parameters.append(max(1, min(1000, int(limit))))
@@ -773,11 +1197,20 @@ class ExtendedCurrentStateStore:
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT cs.* FROM current_states AS cs
-                WHERE cs.worldline_id=?
-                  AND cs.effective_from<=?
-                  AND (cs.closed_at=0 OR cs.closed_at>?)
-                  AND (cs.expires_at=0 OR cs.expires_at>?)
+                WITH applicable AS (
+                  SELECT cs.*,
+                         ROW_NUMBER() OVER (
+                           PARTITION BY cs.scope_id,cs.subject_id,cs.state_key
+                           ORDER BY cs.version DESC,cs.id DESC
+                         ) AS state_rank
+                  FROM current_states AS cs
+                  WHERE cs.worldline_id=?
+                    AND cs.effective_from<=?
+                    AND (cs.closed_at=0 OR cs.closed_at>?)
+                    AND (cs.expires_at=0 OR cs.expires_at>?)
+                )
+                SELECT cs.* FROM applicable AS cs
+                WHERE cs.state_rank=1
                   AND (
                     cs.visibility='public'
                     OR cs.owner_id=?
@@ -787,7 +1220,7 @@ class ExtendedCurrentStateStore:
                           AND sk.learned_at<=?
                     )
                   )
-                ORDER BY cs.subject_id, cs.state_key, cs.version DESC
+                ORDER BY cs.subject_id, cs.state_key
                 """,
                 (
                     worldline_id,
@@ -821,20 +1254,6 @@ def format_current_state_block(
     max_chars: int = 3200,
     subject_labels: dict[str, str] | None = None,
 ) -> str:
-    labels = {
-        "current_location": "当前位置",
-        "current_activity": "当前活动",
-        "current_goal": "当前目标",
-        "current_commitments": "当前承诺",
-        "relationship_stage": "关系阶段",
-        "emotion": "情绪",
-        "physical_state": "身体状态",
-        "body_identity": "身体身份",
-        "soul_identity": "灵魂身份",
-        "schedule": "日程",
-        "outfit": "穿搭",
-        "participants": "共同参与者",
-    }
     evidence_notes = {
         "observed_external": "已观察到的外部状态",
         "scheduled_external": "计划/生成，尚不等于已观察行为",
@@ -849,7 +1268,7 @@ def format_current_state_block(
         "以下是当前世界线内对本角色可见且仍有效的版本化状态。每行都标明主体；不得把别人的状态套到当前角色或用户身上。与普通 Memory 冲突时以此处为准。",
     ]
     for record in records:
-        label = labels.get(record.state_key, record.state_key)
+        label = STATE_LABELS.get(record.state_key, record.state_key)
         if isinstance(record.value, (dict, list)):
             value = json.dumps(record.value, ensure_ascii=False, separators=(",", ":"))
         else:

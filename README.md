@@ -205,7 +205,9 @@ DeepSeek V4 偶尔会在 `finish_reason=stop` 时只返回 `reasoning_content`�
 
 私有/共享状态的知情权限按状态版本记录。指定历史时间查询时，只有当时已经公开、属于请求者本人，或 `learned_at` 不晚于该时间的知情记录才可见；后来获知的信息不会倒灌成过去已经知道。
 
-同进程管理插件可通过 integration API v3 的同步只读函数 `get_admin_state_snapshot(worldline_id="", limit=500)` 获取当前和历史状态。结果包含世界线、作用域、主体、属性、值、visibility、owner、evidence kind、有效/到期/关闭时间、版本、替代链、transition event 和逐版本 knowers。此接口以 SQLite read-only/query-only 模式打开数据库，不提供任何修改方法，也不得用于运行时提示注入。
+同进程管理插件可通过 integration API v4 的同步只读函数 `get_admin_state_snapshot(worldline_id="", limit=500)` 获取当前和历史状态。结果包含世界线、作用域、主体、中文属性名、值、visibility、owner、evidence kind、有效/到期/关闭时间、版本、替代链、transition event 和逐版本 knowers。快照仍以 SQLite read-only/query-only 模式打开数据库，不得用于运行时提示注入。
+
+管理员修正使用独立的 `revise_current_state(...)` 能力：调用方提交基准状态 ID、预期当前 ID/版本、新值、原因和幂等键；服务端从基准版本解析状态流身份并执行原子 CAS。修正当前值或恢复历史值都会追加一个带审计事件的新版本，绝不修改或重新打开旧行。
 
 ### 数据存储
 

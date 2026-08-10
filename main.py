@@ -5,6 +5,7 @@ import inspect
 import json
 import re
 import sqlite3
+import time
 import uuid
 import zoneinfo
 from dataclasses import dataclass
@@ -23,7 +24,15 @@ from astrbot.core.star.star_tools import StarTools
 
 from .core.generator import Generator
 from .core.current_state import (
+    DEFAULT_STATE_EVIDENCE_KIND,
+    DEFAULT_STATE_TTLS,
+    DEFAULT_STATE_VISIBILITY,
     ExtendedCurrentStateStore,
+    STATE_LABELS,
+    STATE_KEY_ALIASES,
+    StateConflictError,
+    VALID_STATE_EVIDENCE_KINDS,
+    VALID_STATE_VISIBILITIES,
     format_current_state_block,
 )
 from .core.session_scope import is_session_enabled
@@ -255,6 +264,191 @@ class DynamicLifeStatePlugin(Star):
         if store is None:
             return []
         return store.admin_snapshot(worldline_id=worldline_id, limit=limit)
+
+    def admin_state_schema_payload(self) -> dict[str, Any]:
+        return {
+            "states": {
+                key: {
+                    "key": key,
+                    "label": STATE_LABELS.get(key, key),
+                    "default_ttl_seconds": int(DEFAULT_STATE_TTLS[key]),
+                    "default_visibility": DEFAULT_STATE_VISIBILITY[key],
+                    "default_evidence_kind": DEFAULT_STATE_EVIDENCE_KIND[key],
+                }
+                for key in DEFAULT_STATE_TTLS
+            },
+            "visibilities": sorted(VALID_STATE_VISIBILITIES),
+            "evidence_kinds": sorted(VALID_STATE_EVIDENCE_KINDS),
+            "aliases": dict(STATE_KEY_ALIASES),
+        }
+
+    async def revise_current_state_payload(
+        self,
+        *,
+        action: str,
+        state_id: int,
+        expected_current_id: int,
+        expected_version: int,
+        value: Any,
+        value_format: str = "string",
+        visibility: str = "",
+        evidence_kind: str = "",
+        confidence: float = 1.0,
+        expiry_mode: str = "preserve",
+        expires_at: int = 0,
+        reason: str,
+        idempotency_key: str,
+        actor_id: str = "",
+    ) -> dict[str, Any]:
+        """Append an administrator correction without mutating old versions."""
+
+        store = self.current_state_store
+        if store is None:
+            return {"success": False, "error": "state_store_disabled"}
+        action = str(action or "").strip().casefold()
+        if action not in {"correct", "restore"}:
+            return {"success": False, "error": "invalid_action"}
+        try:
+            target_id = int(state_id)
+            current_id = int(expected_current_id)
+            current_version = int(expected_version)
+        except (TypeError, ValueError):
+            return {"success": False, "error": "invalid_revision"}
+        reason = str(reason or "").strip()[:500]
+        if not reason:
+            return {"success": False, "error": "reason_required"}
+        idempotency_key = str(idempotency_key or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._-]{7,127}", idempotency_key):
+            return {"success": False, "error": "invalid_idempotency_key"}
+
+        target = store.state_by_id(target_id)
+        current = store.state_by_id(current_id)
+        if target is None or current is None:
+            return {"success": False, "error": "state_not_found"}
+        identity = (
+            target.worldline_id,
+            target.scope_id,
+            target.subject_id,
+            target.state_key,
+        )
+        current_identity = (
+            current.worldline_id,
+            current.scope_id,
+            current.subject_id,
+            current.state_key,
+        )
+        if identity != current_identity:
+            return {"success": False, "error": "state_scope_mismatch"}
+        if action == "correct" and target.id != current.id:
+            return {"success": False, "error": "current_state_required"}
+
+        value_format = str(value_format or "string").strip().casefold()
+        if value_format not in {"string", "json"}:
+            return {"success": False, "error": "invalid_value_format"}
+        if value_format == "string":
+            normalized_value: Any = str(value or "").strip()
+            if not normalized_value:
+                return {"success": False, "error": "value_required"}
+        else:
+            normalized_value = value
+        try:
+            encoded_value = json.dumps(
+                normalized_value,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError):
+            return {"success": False, "error": "invalid_json_value"}
+        if len(encoded_value) > 20000:
+            return {"success": False, "error": "value_too_large"}
+
+        selected_visibility = str(visibility or current.visibility).strip().casefold()
+        if selected_visibility not in VALID_STATE_VISIBILITIES:
+            return {"success": False, "error": "invalid_visibility"}
+        selected_evidence = str(
+            evidence_kind or current.evidence_kind
+        ).strip().casefold()
+        if selected_evidence not in VALID_STATE_EVIDENCE_KINDS:
+            return {"success": False, "error": "invalid_evidence_kind"}
+        try:
+            selected_confidence = float(confidence)
+        except (TypeError, ValueError):
+            return {"success": False, "error": "invalid_confidence"}
+        if not 0 <= selected_confidence <= 1:
+            return {"success": False, "error": "invalid_confidence"}
+
+        now = int(time.time())
+        effective_from = max(now, int(current.effective_from))
+        expiry_mode = str(expiry_mode or "preserve").strip().casefold()
+        selected_expires_at: int | None
+        ttl_seconds: int | None = None
+        if expiry_mode == "preserve":
+            selected_expires_at = int(current.expires_at)
+            if selected_expires_at and selected_expires_at <= effective_from:
+                return {"success": False, "error": "preserved_expiry_is_past"}
+        elif expiry_mode == "default":
+            selected_expires_at = None
+        elif expiry_mode == "never":
+            selected_expires_at = 0
+        elif expiry_mode == "custom":
+            try:
+                selected_expires_at = int(expires_at)
+            except (TypeError, ValueError):
+                return {"success": False, "error": "invalid_expiry"}
+            if selected_expires_at <= effective_from:
+                return {"success": False, "error": "invalid_expiry"}
+        else:
+            return {"success": False, "error": "invalid_expiry_mode"}
+
+        transition_event_id = f"admin-state:{idempotency_key}"
+        source_type = (
+            "admin_state_correction"
+            if action == "correct"
+            else "admin_state_restore"
+        )
+        try:
+            record = store.set_state(
+                worldline_id=current.worldline_id,
+                scope_id=current.scope_id,
+                subject_id=current.subject_id,
+                state_key=current.state_key,
+                value=normalized_value,
+                # This timestamp is assigned by the store, not supplied by the
+                # administrator.  Keeping it unspecified makes a delayed retry
+                # with the same idempotency key compare the same request.
+                effective_from=None,
+                expires_at=selected_expires_at,
+                ttl_seconds=ttl_seconds,
+                source_type=source_type,
+                source_id=str(actor_id or "botmesh_memory_page").strip()[:160],
+                confidence=selected_confidence,
+                transition_event_id=transition_event_id,
+                reason=reason,
+                persona_fingerprint=current.persona_fingerprint,
+                visibility=selected_visibility,
+                owner_id=current.owner_id,
+                evidence_kind=selected_evidence,
+                expected_current_id=current_id,
+                expected_current_version=current_version,
+                force_new_version=True,
+                base_state_id=target.id,
+                inherit_knowledge_from_id=current.id,
+            )
+        except StateConflictError as exc:
+            return {
+                "success": False,
+                "error": "state_conflict",
+                "current_id": exc.current_id,
+                "current_version": exc.current_version,
+            }
+        except ValueError as exc:
+            return {
+                "success": False,
+                "error": "invalid_state_revision",
+                "message": str(exc)[:300],
+            }
+        return {"success": True, "state": record.to_dict()}
 
     async def grant_state_knowledge_payload(
         self,
@@ -835,6 +1029,15 @@ class DynamicLifeStatePlugin(Star):
                         owner_id=subject_id,
                         evidence_kind="configured",
                     )
+                except StateConflictError as exc:
+                    logger.info(
+                        "[DynamicLifeState] 初始身份状态已被更新版本覆盖，跳过迟到写入: "
+                        "scope=%s key=%s current=%s/v%s",
+                        runtime.scope_id,
+                        state_key,
+                        exc.current_id,
+                        exc.current_version,
+                    )
                 except (OSError, sqlite3.Error, ValueError):
                     logger.exception(
                         "[DynamicLifeState] 初始身份状态写入失败: scope=%s key=%s",
@@ -908,6 +1111,14 @@ class DynamicLifeStatePlugin(Star):
                     evidence_kind="configured",
                     known_by=known_by,
                     knowledge_kind="relation_participant",
+                )
+            except StateConflictError as exc:
+                logger.info(
+                    "[DynamicLifeState] 初始关系状态已被更新版本覆盖，跳过迟到写入: "
+                    "scope=%s current=%s/v%s",
+                    runtime.scope_id,
+                    exc.current_id,
+                    exc.current_version,
                 )
             except (OSError, sqlite3.Error, ValueError):
                 logger.exception(
@@ -1105,6 +1316,15 @@ class DynamicLifeStatePlugin(Star):
                     reason="mirror_effective_dls_state",
                     owner_id=subject_id,
                     evidence_kind=evidence_kind,
+                )
+            except StateConflictError as exc:
+                logger.info(
+                    "[DynamicLifeState] 扩展状态迟到或版本冲突，保留当前修正版: "
+                    "scope=%s key=%s current=%s/v%s",
+                    runtime.scope_id,
+                    state_key,
+                    exc.current_id,
+                    exc.current_version,
                 )
             except (OSError, sqlite3.Error, ValueError):
                 logger.exception(
