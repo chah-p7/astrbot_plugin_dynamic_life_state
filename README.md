@@ -1,123 +1,91 @@
 # DynamicLifeState - 动态生活状态插件
 
-AstrBot 插件，用于为 Bot 生成某个日期的全天生活状态，并在每次 LLM 请求前注入当前时段的日程与穿搭。
+AstrBot 插件，用于按可配置的业务周期为 Bot 生成生活状态时间线，并在每次 LLM 请求前注入当前时段的日程与穿搭。
 
-## ✨ 功能特性
+## 功能特性
 
-- **自然日状态**：每份状态对应北京时间的 `YYYY-MM-DD` 日期，范围为当天 `[00:00, 24:00)`
-- **自动生成与懒加载**：每日当地时间 `00:00` 生成；当天状态缺失时，在首次对话或查询时生成
-- **动态时段匹配**：支持自然时段和具体时间区间，并根据当前时间选择状态
-- **历史状态参考**：保留最近 7 个日期的状态，生成时可参考最近若干个成功状态
-- **节日感知**：按内置中国日历查询当天节日，用于生成日程并随状态注入
+- **周期状态生成**：按 `generate_time` 划分业务周期，每个周期生成一份完整生活状态
+- **自动生成与补偿**：支持每日定时生成；缺少当前状态时，会在首次对话或查询时自动补充生成
+- **动态时段匹配**：支持自然时段和具体时间区间，并根据当前时间选择对应日程与穿搭
+- **历史状态参考**：生成新状态前归档旧状态，可参考最近若干个成功业务周期
 - **临时上下文注入**：默认通过临时用户内容注入，不写入 AstrBot 对话历史
-- **完整状态查询**：提供指令和 LLM Tool，可查询今天或指定日期的完整状态
+- **完整状态查询**：提供指令和 LLM Tool，可查询当前或指定业务日期的完整状态
 - **会话范围控制**：支持白名单、黑名单和全部启用三种模式
+- **失败保护**：状态归档、生成和持久化分别处理，存储失败时保留已有状态
+- **BotMesh 分群人格**：按当前平台账号和逻辑群读取实际生效的群 Persona，不再共用一份全局人格
+- **客观日程协调**：同群多个 Bot 一次联合生成；共同活动通过 `shared_events` 投影到所有参与 Bot，主观看法仍各自独立
+- **Bot 临时改期**：角色明确改变行动后可调用工具临时覆盖日程；共同活动按事件 ID 同步修改或撤销
 
-## 📝 版本变化
-
-### v0.3.1
-
-- 指令和 LLM Tool 输出新增节日行：`/dls show`、`/dls full` 和 `get_full_dynamic_life_state` 在日期后显示 `🎉 节日：<节日名>`，非节日为“无”
-- `/dls regen` 强制重新生成失败时保留当天原有成功状态，不再用失败状态覆盖可用状态
-- 每个自然日自动生成最多尝试 3 次，达到上限后自动路径不再调用 LLM，只能通过 `/dls regen` 手动重试；插件重载（如修改配置触发重载）后自动清零
-- `fake_tool_call` 与 `extra_user_content_parts` 两种注入方式使用相同的 `<life_state>` 文本，内容完全一致，仅传递方式不同
-
-完整内容见 [更新日志](CHANGELOG.md)。
-
-<details>
-<summary>📋 历史更新日志</summary>
-
-### v0.3.0
-
-- 引入 `holidays`，按中国大陆 `CN` 日历查询节日
-- 时区固定为 `Asia/Shanghai`，不再提供时区或节日国家配置
-- 移除状态中的 `timezone` 字段和 `{timezone}` 提示词占位符
-- 自定义提示词仍包含 `{timezone}` 时使用当前内置默认模板，但不覆盖用户配置
-- 新增 `{holiday}` 提示词占位符，非节日为“无”
-- 节日名称随状态持久化，并加入临时上下文和 fake tool call 注入
-- 节日查询使用 `observed=False`，不包含周末顺延补假
-- 旧状态缺少 `holiday` 字段时兼容为“无”
-- 新增 `{timeline_optional_fields}` 提示词占位符，按字段注册表动态生成
-- 时间线可选字段（`mood`、`location`、`note`）改为注册表驱动，新增字段只需维护 `OPTIONAL_TIMELINE_FIELDS` 字典
-- 未知、空值和非字符串的可选字段会被丢弃；持久化和各注入模式只输出实际存在的可选字段
-
-### v0.2.0
-
-这是一次破坏性升级：
-
-- 生活状态改为配置时区下某个日期的全天状态，范围为当天 `[00:00, 24:00)`
-- LLM 输出字段由 `business_date` 改为 `date`，不接受旧字段别名
-- 移除 `generate_time`、业务日期和业务周期，固定在当地时间每日 `00:00` 生成
-- 插件初始化或重载时不主动生成；当天状态缺失时，等待 `00:00` 任务、首次对话或当天状态查询
-- 提示词占位符改为 `{date}`、`{timezone}`、`{persona}`、`{history_states}` 和 `{extra_requirements}`
-- 自定义提示词包含 `{business_date}`、`{cycle_start}` 或 `{cycle_end}` 时，记录警告并使用新版默认模板，但不覆盖用户配置
-- 旧状态不会转换；初始化时会将旧版或无法识别的 `life_state.json` 和整个 `history/` 移入 `legacy_backup_<UTC时间戳>/`
-- 备份失败时中止插件初始化并保留或回滚原文件；备份成功后保持新存储为空，等待正常生成入口
-
----
-
-完整内容见 [更新日志](CHANGELOG.md)。
-
-</details>
-
-## 📦 安装
+## 安装
 
 通过 AstrBot 插件管理界面安装，或将本插件目录放置到 AstrBot 的插件目录中。
 
-插件依赖 `APScheduler` 和 `holidays`，AstrBot 安装插件依赖时会根据 `requirements.txt` 自动安装。
+插件依赖 `APScheduler`，通过 AstrBot 安装插件依赖时会根据 `requirements.txt` 自动安装。
 
-## ⚙️ 配置项
+## 配置项
+
+安装后可在 AstrBot WebUI 中配置。`generate_time`、时区和定时任务会在插件初始化时解析。
 
 | 配置项 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `session_list_mode` | string | `whitelist` | `none` 全部启用，`whitelist` 仅列表启用，`blacklist` 列表禁用 |
+| -------- | ------ | -------- | ------ |
+| `session_list_mode` | string | `whitelist` | 会话范围模式：`none` 全部启用，`whitelist` 仅列表启用，`blacklist` 列表禁用 |
 | `session_list` | list | `[]` | 会话 UMO 列表，例如 `default:GroupMessage:123456`，可通过 `/sid` 获取 |
-| `history_reference_days` | int | `3` | 生成时参考的最近成功历史状态数量，范围 0–7 |
+| `generate_time` | string | `07:00` | 每日生成时间，同时也是业务周期边界，格式为 `HH:MM` |
+| `history_reference_days` | int | `3` | 生成时参考的最近成功历史业务周期数，范围为 0–7；设为 0 时不参考历史状态 |
 | `llm_provider_id` | string | `""` | 用于生成状态的 LLM Provider；留空时使用当前默认 Provider |
+| `normalization_provider_id` | string | `""` | 联合生成原文无法直接解析时使用的 JSON 标准化模型；留空沿用生成模型 |
+| `group_generation_timeout_seconds` | int | `180` | BotMesh 联合日程生成超时秒数 |
+| `group_normalization_timeout_seconds` | int | `90` | 已保存原文标准化超时秒数 |
+| `group_generation_max_tokens` | int | `8192` | 联合日程生成最大输出 Token |
+| `group_normalization_max_tokens` | int | `8192` | JSON 标准化最大输出 Token |
+| `group_reasoning_effort` | string | `auto` | DeepSeek V4 默认禁用额外推理，避免没有最终 JSON 正文 |
 | `persona_id` | string | `""` | 用于生成状态的人格设定；留空时使用当前默认人格 |
-| `injection_mode` | string | `extra_user_content_parts` | `extra_user_content_parts` 或 `fake_tool_call` |
-| `prompt_template` | text | 内置模板 | 状态生成提示词；留空或包含旧版占位符时使用内置模板 |
-| `debug_mode` | bool | `false` | 输出生成提示词、模型返回和注入内容等调试日志 |
+| `persona_source` | string | `botmesh_auto` | 优先读取 BotMesh 当前 Bot＋逻辑群 Persona；不可解析时回退 AstrBot |
+| `injection_mode` | string | `extra_user_content_parts` | 状态注入方式：`extra_user_content_parts` 或 `fake_tool_call` |
+| `prompt_template` | text | 内置模板 | 状态生成提示词；留空时使用内置模板 |
+| `botmesh_group_prompt_template` | text | 内置模板 | 多 Bot 联合日程提示词；支持 Persona、关系、历史和共同事件约束 |
+| `allow_bot_schedule_updates` | bool | `true` | 允许 Bot 在明确改变行动后调用临时日程工具 |
+| `bot_schedule_update_max_minutes` | int | `360` | 单次临时覆盖最长分钟数，范围 5–720 |
+| `debug_mode` | bool | `false` | 输出生成提示词、模型原始返回和注入内容等调试日志 |
+
+BotMesh 模式下，状态文件按 `Bot ID + 逻辑群` 隔离保存在 `scopes/` 子目录。人格指纹变化后会自动重新生成该群全部 Bot 的状态，避免旧人格日程继续注入。
+
+`update_dynamic_life_schedule` 和 `clear_temporary_dynamic_life_schedule` 是提供给 Bot 的 LLM Tool。个人活动只覆盖当前 Bot；传入已验证的 `participant_bot_ids` 时，同一临时客观事件会写入所有参与 Bot，并在撤销时一起清除。
 
 默认使用白名单模式。如果 `session_list` 为空，插件不会向任何会话注入状态，LLM Tool 也会返回当前会话未启用。
+
+管理员可直接在群内使用 `/dls enable` 将当前群加入启用范围，使用
+`/dls disable` 关闭当前群。命令会保存完整 UMO，并兼容白名单、黑名单和全局模式。
 
 ### 提示词占位符
 
 | 占位符 | 内容 |
-| --- | --- |
-| `{date}` | 目标日期，格式为 `YYYY-MM-DD` |
-| `{holiday}` | 目标日期的中国大陆节日名称；非节日或查询失败时为“无” |
+| -------- | ------ |
+| `{business_date}` | 当前业务日期，格式为 `YYYY-MM-DD` |
+| `{cycle_start}` | 业务周期开始时间，包含时区偏移 |
+| `{cycle_end}` | 业务周期结束时间，包含时区偏移 |
 | `{persona}` | 选定人格的系统提示词 |
-| `{history_states}` | 最近成功历史状态；无可用历史时为“无” |
-| `{extra_requirements}` | `/dls regen` 附带的额外要求；没有时为“无” |
-| `{timeline_optional_fields}` | 时间线可选字段清单，由字段注册表动态生成，例如 `mood（心情）、location（地点）、note（备注）` |
+| `{history_states}` | 最近成功历史状态的渲染文本；无可用历史时为“无” |
+| `{extra_requirements}` | `/dls regen` 附带的额外要求；无额外要求时为“无” |
 
-内置模板将历史状态和额外要求放在提示词末尾，以尽量保持前缀稳定。自定义模板不会自动补齐缺失的占位符；未知占位符保持原样保留。
+内置模板将历史状态和额外要求放在提示词末尾，以尽量保持前缀稳定。自定义模板不会自动补齐缺失的占位符。
 
 <details>
 <summary>提示词模板</summary>
 
 ```text
-请根据角色设定，生成该角色在指定日期内的动态生活状态。
+请根据角色设定，生成该角色在指定业务周期内的动态生活状态。
 
-日期：{date}
-节日：{holiday}
-状态范围：当天 00:00（含）至次日 00:00（不含）。所有时段均按日期 {date} 当天解释。
+业务日期：{business_date}
+业务周期：{cycle_start} <= time < {cycle_end}
 
 角色设定：
 {persona}
 
-强制约束：
+自然时段按所在地自然日期解释；例如周期从 07:00 开始时，业务日期当天之后的"凌晨"是次日 00:00-06:00。
+自然时段条目只对应业务周期内按时间排序的第一个有效片段，如需精确安排周期尾部，请使用具体时间区间（如"06:00-07:00"）覆盖。
 
-1. 只输出一个可被 JSON 解析的对象，不要输出 Markdown、解释、注释或多余文本。
-2. 顶层必须包含 date、schedule_summary、style_summary、timeline 四个字段。date 必须严格等于 "{date}"。
-3. timeline 至少包含 3 个时间段，每个时间段中必须包含 time、schedule、outfit 三个字段。
-4. timeline 中的每一项可以按需添加以下可选字段：{timeline_optional_fields}。
-5. time 可以使用 "凌晨"、"早上"、"上午"、"中午"、"下午"、"傍晚"、"晚上"、"深夜" 这类自然时段，也可以使用 "08:00-09:00"、"23:00-01:00" 这类具体时间区间。
-6. 跨午夜具体区间只保留当前日期内午夜前的部分。例如 "23:00-01:00" 在本状态中仅表示 23:00-24:00。
-
-时段参考映射（左闭右开）：
-
+自然时段参考映射（左闭右开）：
 凌晨：00:00-06:00
 早上：06:00-09:00
 上午：09:00-12:00
@@ -127,19 +95,26 @@ AstrBot 插件，用于为 Bot 生成某个日期的全天生活状态，并在�
 晚上：20:00-23:00
 深夜：23:00-24:00
 
+强制约束：
+
+1. 只输出一个可被 JSON 解析的对象，不要输出 Markdown、解释、注释或多余文本。
+2. 顶层必须包含 business_date、schedule_summary、style_summary、timeline 四个字段。business_date 必须严格等于 "{business_date}"。
+3. timeline 至少包含 3 个时间段。timeline 中每一项必须包含 time、schedule、outfit 三个字段，可以额外添加 mood、location、note 等字段。
+4. time 可以使用 "凌晨"、"早上"、"上午"、"中午"、"下午"、"傍晚"、"晚上"、"深夜"，也可以使用 "08:00-09:00"、"23:00-01:00" 这类具体时间区间。
+
 生成要求：
 
 1. 内容应符合角色设定，不要与角色身份、性格、生活方式明显冲突；日程和穿搭保持简洁自然，不要过度夸张。
-2. 生成结果总体上应体现当天不同时间段生活状态的流动感，但不要描述变化过程。
+2. 生成结果总体上应体现业务周期内不同时间段生活状态的流动感，但不要描述变化过程。
 3. schedule 字段描述该时间段正在进行或持续的生活状态，保持简洁自然，无需过渡说明。
-4. outfit 字段应直接用名词短语描述穿搭，无需使用动作词，即使重复/相同也如实描述。
+4. outfit 字段应直接用名词短语描述穿搭，无需使用动作词，即使重复也如实描述。
 
 输出格式必须类似下面的 JSON：
 
 {
-"date": "{date}",
-"schedule_summary": "当天整体日程的简短描述",
-"style_summary": "当天整体穿搭或氛围的简短描述",
+"business_date": "{business_date}",
+"schedule_summary": "该业务周期整体日程的简短描述",
+"style_summary": "该业务周期整体穿搭或氛围的简短描述",
 "timeline": [
 {
 "time": "上午",
@@ -168,58 +143,71 @@ AstrBot 插件，用于为 Bot 生成某个日期的全天生活状态，并在�
 
 </details>
 
-## 💬 指令
+## 指令
+
+当前已实现指令的权限如下：
 
 | 指令 | 权限 | 说明 |
-| --- | --- | --- |
+| ------ | ------ | ------ |
 | `/dls show` | 管理员 | 查看当前时间对应的时段状态 |
 | `/dls show <时段>` | 管理员 | 查看指定自然时段，例如“上午”“晚上” |
-| `/dls show <HH:MM>` | 管理员 | 查看今天指定时间点的状态 |
-| `/dls full` | 管理员 | 查看今天的概况、氛围和完整时间线 |
-| `/dls full <YYYY-MM-DD>` | 管理员 | 查询已有的指定日期状态，不生成历史状态 |
-| `/dls regen [额外要求]` | 管理员 | 强制重新生成今天的状态，可附加自然语言要求；失败时保留原状态 |
+| `/dls show <HH:MM>` | 管理员 | 查看当前业务周期内指定时间点的状态 |
+| `/dls full` | 管理员 | 查看当前业务日期的概况、氛围和完整时间线 |
+| `/dls full <YYYY-MM-DD>` | 管理员 | 查看指定业务日期的完整状态；仅查询已有数据，不生成历史状态 |
+| `/dls regen [额外要求]` | 管理员 | 强制重新生成当前业务日期的状态，可附加整段自然语言要求 |
+| `/dls raw` | 管理员 | 查看当前 BotMesh 群最近一次联合生成的阶段、错误和原始回复预览 |
+| `/dls normalize` | 管理员 | 只用已保存的原始回复重试 JSON 标准化，不重新生成日程 |
 
-## 🛠️ LLM Tool
+DeepSeek V4 偶尔会在 `finish_reason=stop` 时只返回 `reasoning_content`、不返回最终 `content`。插件会把这类 reasoning-only 返回作为可恢复原文持久化，再尝试本地解析或独立标准化，并在 `/dls raw` 中明确标注来源。
 
-插件注册 `get_full_dynamic_life_state` Tool。仅当用户明确询问全天安排、完整日程、其他时段状态或历史状态时，模型才应调用。
+## LLM Tool
 
-- 不传 `date`：返回今天的完整状态
-- 传入 `YYYY-MM-DD`：查询对应日期的当前或历史状态
+插件注册 `get_full_dynamic_life_state` Tool。仅当用户明确询问全天安排、完整日程、其他时段状态或历史状态时，模型才应调用该工具。
+
+- 不传 `date`：返回当前业务周期的完整状态
+- 传入 `YYYY-MM-DD`：查询对应业务日期的当前或历史状态
 - Tool 与自动注入共用会话范围配置
 
-## 🔄 工作原理
+## 工作原理
 
-### 状态生成
+### 状态生成流程
 
-1. 使用内置 `Asia/Shanghai` 时区确定目标日期
-2. 将其他日期的当前状态归档到 `history/`
-3. 读取目标日期之前最近 N 个成功状态
-4. 根据内置中国大陆 `CN` 日历查询目标日期的节日名称
-5. 将日期、节日、人格、历史状态、额外要求和可选字段清单渲染到提示词
-6. 调用 LLM Provider，并校验返回 JSON 的 `date` 和时间线；必填字段缺失或类型错误的时间线条目被过滤，可选字段按注册表白名单过滤并丢弃空值
-7. 原子写入今天的状态；同一日期重新生成时直接替换
+1. 根据 AstrBot 全局时区、当前时间和 `generate_time` 计算业务日期与周期边界
+2. 生成前将其他业务日期的当前状态归档到 `history/`
+3. 读取早于目标日期的最近 N 个成功历史状态
+4. 将业务周期、人格、历史状态和额外要求渲染到提示词
+5. 调用配置的 LLM Provider，并校验返回的 JSON 结构、业务日期和时间段
+6. 原子写入当前状态；同一业务日期重新生成时直接替换旧状态
 
-节日查询固定使用 `observed=False` 和 `zh_CN`。这会排除周末顺延补假；中国调休形成、但被库正式列为公共假日的休息日仍可能返回。
+状态可能由以下入口触发生成：
 
-状态可能由以下入口触发：
-
-- 每日当地时间 `00:00` 定时任务
-- 当前状态缺失时的首次 LLM 请求
-- `/dls show` 或 `/dls full` 查询今天
+- 每日 `generate_time` 定时任务
+- 当前业务周期没有有效状态时的首次 LLM 请求
+- `/dls show` 或 `/dls full` 查询当前状态时
 - `/dls regen` 强制重新生成
 
-插件初始化或重载只加载状态和启动调度器，不会立即生成缺失状态。
+### 状态注入流程
 
-并发入口共用生成锁。同一日期和时区只会生成一次，强制重新生成除外。`generated_at` 始终记录模型调用实际完成时间。
-
-生成失败时不会持久化失败标记，也不会覆盖已有状态：强制重新生成（`/dls regen`）失败时保留当天原有成功状态，其余入口失败时返回无可用状态。自动生成（非 `/dls regen`）每个自然日最多尝试 3 次，达到上限后自动路径不再调用 LLM，只能通过 `/dls regen` 手动重试；失败计数仅保存在内存中，插件重载（如修改配置触发重载）后自动清零。
-
-### 状态注入
+每次 LLM 请求前，插件会先检查会话范围，再选择当前业务周期和当前时段：
 
 - `extra_user_content_parts`：以临时 `TextPart` 注入 `<life_state>`，不写入 conversation history，推荐使用
-- `fake_tool_call`：向请求上下文追加伪造工具调用消息对；Gemini Provider 自动降级为前一种方式
+- `fake_tool_call`：向请求上下文追加伪造工具调用消息对；Gemini Provider 会自动降级为 `extra_user_content_parts`
 
-两种注入方式使用相同的 `<life_state>` 文本，仅传递方式不同。注入内容包含日期、节日、当前日期时间和当前时段状态，其中可选字段按注册表动态渲染，只输出实际存在的字段。完整时间线通过指令或 LLM Tool 按需查询。
+注入内容只包含当前时段所需的信息。全天状态和其他时段安排由 `get_full_dynamic_life_state` 按需查询。
+
+启用扩展 Current State 后，`current_state.sqlite3` 会为每个状态版本同时保存可见性和证据性质：
+
+- `observed_external`：确实观察到的外部行为或状态
+- `scheduled_external`：DLS 生成的日程、地点、活动、穿搭或参与者，不宣称已经被观察到
+- `self_reported_internal` / `declared_internal`：本人陈述或明确声明的内部状态
+- `inferred_internal`：模型推断的情绪、目标或身体感受，不等同于外部事实
+- `configured`：身份和关系等配置锚点
+
+私有/共享状态的知情权限按状态版本记录。指定历史时间查询时，只有当时已经公开、属于请求者本人，或 `learned_at` 不晚于该时间的知情记录才可见；后来获知的信息不会倒灌成过去已经知道。
+
+同进程管理插件可通过 integration API v4 的同步只读函数 `get_admin_state_snapshot(worldline_id="", limit=500)` 获取当前和历史状态。结果包含世界线、作用域、主体、中文属性名、值、visibility、owner、evidence kind、有效/到期/关闭时间、版本、替代链、transition event 和逐版本 knowers。快照仍以 SQLite read-only/query-only 模式打开数据库，不得用于运行时提示注入。
+
+管理员修正使用独立的 `revise_current_state(...)` 能力：调用方提交基准状态 ID、预期当前 ID/版本、新值、原因和幂等键；服务端从基准版本解析状态流身份并执行原子 CAS。修正当前值或恢复历史值都会追加一个带审计事件的新版本，绝不修改或重新打开旧行。
 
 ### 数据存储
 
@@ -231,27 +219,26 @@ data/plugin_data/astrbot_plugin_dynamic_life_state/
     └── life_state_2026.06.30.json
 ```
 
-- `life_state.json` 直接保存一个当前状态对象
-- 每个历史文件直接保存一个对应日期的状态对象
-- 最多保留最近 7 个有效历史文件
+- `life_state.json` 只保存当前业务日期的状态
+- 历史文件名中的日期为业务日期，每个文件只保存一个业务日期
+- 最多保留最近 7 个有效历史文件；损坏或日期不匹配的历史文件会在清理时删除
 - 生成提示词只参考 `status == "ok"` 且早于目标日期的历史状态
+- `/dls full <YYYY-MM-DD>` 和 LLM Tool 均可查询保留期内的历史状态
 
 ### 状态数据格式
 
-LLM 必须返回可解析的 JSON 对象：
+LLM 必须返回可解析的 JSON 对象，至少包含以下字段：
 
 ```json
 {
-  "date": "2026-06-30",
-  "schedule_summary": "当天整体日程",
-  "style_summary": "当天整体穿搭或氛围",
+  "business_date": "2026-06-30",
+  "schedule_summary": "该业务周期的整体日程",
+  "style_summary": "该业务周期的整体穿搭或氛围",
   "timeline": [
     {
       "time": "上午",
       "schedule": "处理资料和消息",
-      "outfit": "浅色针织衫、牛仔裤",
-      "mood": "专注",
-      "location": "家"
+      "outfit": "浅色针织衫、牛仔裤"
     },
     {
       "time": "14:00-17:00",
@@ -262,34 +249,22 @@ LLM 必须返回可解析的 JSON 对象：
 }
 ```
 
-时间线条目中 `time`、`schedule`、`outfit` 为必填字段；可选字段由字段注册表定义（当前为 `mood`、`location`、`note`）。可选字段为空的字符串、非字符串以及未注册的字段（如模型幻觉输出的其他键）会被直接丢弃。插件持久化时会额外写入由插件计算的 `holiday`，以及 `status` 和真实的 `generated_at`。模型输出中的 `holiday` 不会被采用。
+`timeline` 至少需要一个可解析条目；内置提示词会要求模型生成至少 3 个时段。每个有效条目必须包含 `time`、`schedule` 和 `outfit`。
 
-持久化文件保持与模型输出相同的扁平结构，可选字段直接与必填字段平级，不会嵌套成 `extra_fields` 对象：
+## 业务周期与时段规则
 
-```json
-{
-  "time": "上午",
-  "schedule": "处理资料和消息",
-  "outfit": "浅色针织衫、牛仔裤",
-  "mood": "专注",
-  "location": "家"
-}
+业务日期不是自然日。例如 `generate_time=07:00` 时，业务日期 `2026-06-30` 对应：
+
+```text
+[2026-06-30 07:00, 2026-07-01 07:00)
 ```
 
-### 可选字段注册表
+因此该业务日期中的“凌晨”位于次日自然日期，即 `2026-07-01 00:00–06:00`。状态生成后会冻结当时的周期边界，后续修改 `generate_time` 不会重新解释已有状态。
 
-可选字段由 `core/state.py` 中的 `OPTIONAL_TIMELINE_FIELDS` 注册表唯一定义，字典顺序即渲染顺序。注册表承担字段白名单、中文标签、渲染图标、渲染顺序和提示词字段说明的职责；后续新增可选字段只需修改该字典，无需改动解析、持久化或渲染代码。各渲染位置按注册表动态遍历：
-
-- 历史状态参考：`- 心情：专注`（仅输出实际存在的字段）
-- 临时上下文注入与 fake tool call：均为 `当前心情: 专注`，标签由「当前」+ 注册表中的中文标签组成，两种注入方式使用相同的 `<life_state>` 文本
-- 指令与 LLM Tool 输出：`🙂 专注` 等，按注册表图标渲染
-
-## ⏰ 时间段规则
-
-### 自然时段
+### 自然时段映射
 
 | 时段 | 区间 |
-| --- | --- |
+| ------ | ------ |
 | 凌晨 | 00:00–06:00 |
 | 早上 | 06:00–09:00 |
 | 上午 | 09:00–12:00 |
@@ -301,32 +276,34 @@ LLM 必须返回可解析的 JSON 对象：
 
 所有区间均为左闭右开。例如 12:00 属于“中午”，14:00 属于“下午”。
 
-### 具体区间与跨午夜
+### 匹配优先级
 
-- 具体区间优先于自然时段
-- `24:00`只能作为结束点，`00:00-00:00`无效
-- 跨午夜范围会截断在当天结束处：`23:00-02:00`仅按`23:00-24:00`生效
-- 当天`00:00-02:00`需要单独条目，或者使用“凌晨”自然时段
-- 没有匹配条目时，插件临时返回“空闲”，并继承当天最近的更早穿搭
+1. **具体时间区间**：`12:30-13:30` 等具体区间覆盖查询时间时优先使用
+2. **自然时段**：使用该自然时段在业务周期内按时间排序的第一个有效片段
+3. **空缺回退**：没有匹配条目时，临时返回 `schedule="空闲"`，穿搭继承周期内最近的更早时段
 
-## ⚠️ 注意事项
+自然时段被业务周期边界切出的周期尾部残片不会重复使用同一条目。例如周期结束前的 `06:00–07:00` 如需精确安排，应在时间线中增加具体时间区间。
+
+## 注意事项
 
 - 所有会话共享一份全局生活状态，不按会话、群组或人格分别存储
-- 修改人格或 Provider 不会重写已有状态，需要使用 `/dls regen` 或等待第二天
-- 日期、每日生成任务和时间线的时区均固定使用 `Asia/Shanghai`
-- 插件不读取聊天记录，也不集成天气或外部日程 API
+- 修改人格或 Provider 不会重写已有状态，需要使用 `/dls regen` 或等待下一业务周期
+- 自定义提示词应保留 JSON 输出约束；模型返回无法解析、日期不匹配或时间线无有效条目时，本次状态会标记为生成失败
+- 插件使用 AstrBot 全局时区；时区无效时回退到 `Asia/Shanghai`
+- `generate_time` 必须使用严格的 `HH:MM` 格式；无效配置会回退到 `07:00`
+- 插件不读取聊天记录，也不集成天气、节日或外部日程 API
 
-## 🧩 兼容性
+## 兼容性
 
-- AstrBot v4.26.4+
-- Python 3.10+
+- 在 AstrBot v4.26.4 环境验证
 - 状态生成需要至少一个可用的文本 LLM Provider
+- 功能与平台适配器无关，但 `fake_tool_call` 的支持情况取决于 Provider
 
 ## 🔗 相关项目
 
 - **[AstrBot](https://github.com/AstrBotDevs/AstrBot)** - 核心
-- **[AstrBot Life Scheduler Plugin](https://github.com/muyouzhi6/astrbot_plugin_life_scheduler)** - 灵感来源
+- **[AstrBot Life Scheduler Plugin](https://github.com/muyouzhi6/astrbot_plugin_life_scheduler)** - 一个为 AstrBot 设计的拟人化生活日程生成插件。本项目的灵感来源
 
-## 📄 许可证
+## 许可证
 
-[AGPL-3.0](LICENSE)
+[GNU Affero General Public License v3.0](LICENSE)
