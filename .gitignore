@@ -201,6 +201,29 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
+# AstrBot runtime state and local release artifacts
+data/
+plugin_data/
+config/
+logs/
+tmp/
+cache/
+backups/
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.jsonl
+*.bak
+*.backup
+*.old
+*.orig
+*.tmp
+*.lock
+*.tar
+*.tar.gz
+*.zip
+
 # Marimo
 marimo/_static/
 marimo/_lsp/

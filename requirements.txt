@@ -1,2 +1,1 @@
-apscheduler>=3.11.0,<4
-holidays>=0.101,<1
+APScheduler>=3.11.0,<4

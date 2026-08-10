@@ -1,28 +1,42 @@
 {
+    "extended_current_state_enabled": {
+        "type": "bool",
+        "description": "启用扩展 Current State",
+        "hint": "独立灰度开关。关闭时继续使用现有日程、穿搭和临时覆盖逻辑。",
+        "default": false
+    },
     "session_list_mode": {
         "type": "string",
         "description": "会话名单模式",
         "hint": "whitelist=仅列表中的会话启用；blacklist=列表中的会话不启用；none=所有会话启用。",
-        "options": [
-            "whitelist",
-            "blacklist",
-            "none"
-        ],
+        "options": ["whitelist", "blacklist", "none"],
         "default": "whitelist"
     },
     "session_list": {
         "type": "list",
         "description": "会话名单列表",
-        "hint": "需填写完整 UMO（如 default:GroupMessage:123456）。可通过 /sid 获取。",
+        "hint": "优先填写 group:<BotMesh逻辑群名>；也支持 raw_group:<平台群ID> 和完整 UMO。逻辑群名不会因 Bot 账号变化而失效。",
         "items": {
             "type": "string"
         },
         "default": []
     },
+    "current_state_max_chars": {
+        "type": "int",
+        "description": "Current State 最大字符数",
+        "hint": "同世界线公有状态、当前 Bot 私有状态及已见证共享状态的总注入上限。",
+        "default": 2400
+    },
+    "generate_time": {
+        "type": "string",
+        "description": "业务周期边界与生成时间",
+        "hint": "使用 HH:MM。已生成状态的周期不会被重新解释；新配置周期开始后会生成新状态，并替换同一业务日期的旧状态。",
+        "default": "07:00"
+    },
     "history_reference_days": {
         "type": "int",
         "description": "历史状态参考天数",
-        "hint": "生成时可参考的最近成功历史状态数量。设为 0 时不参考历史日程。",
+        "hint": "生成时可参考的历史状态天数。设为 0 时则不参考历史日程。",
         "slider": {
             "min": 0,
             "max": 7,
@@ -37,12 +51,59 @@
         "_special": "select_provider",
         "default": ""
     },
+    "normalization_provider_id": {
+        "type": "string",
+        "description": "JSON 标准化模型 ID",
+        "hint": "仅在联合生成原文无法直接解析时使用。留空则沿用动态生活状态生成模型。",
+        "_special": "select_provider",
+        "default": ""
+    },
+    "group_generation_timeout_seconds": {
+        "type": "int",
+        "description": "联合生成超时秒数",
+        "hint": "BotMesh 多 Bot 日程请求的最长等待时间。",
+        "slider": {"min": 10, "max": 900, "step": 10},
+        "default": 180
+    },
+    "group_normalization_timeout_seconds": {
+        "type": "int",
+        "description": "标准化超时秒数",
+        "hint": "只处理已保存原始回复的 JSON 标准化请求最长等待时间。",
+        "slider": {"min": 10, "max": 600, "step": 10},
+        "default": 90
+    },
+    "group_generation_max_tokens": {
+        "type": "int",
+        "description": "联合生成最大输出 Token",
+        "hint": "限制第一阶段联合日程生成的最大输出长度。",
+        "default": 8192
+    },
+    "group_normalization_max_tokens": {
+        "type": "int",
+        "description": "标准化最大输出 Token",
+        "hint": "限制第二阶段 JSON 标准化的最大输出长度。",
+        "default": 8192
+    },
+    "group_reasoning_effort": {
+        "type": "string",
+        "description": "联合生成推理强度",
+        "hint": "auto 会对 DeepSeek V4 禁用额外推理，避免只返回推理过程而没有 JSON 正文；其他模型不主动覆盖。",
+        "options": ["auto", "none", "low", "medium", "high"],
+        "default": "auto"
+    },
     "persona_id": {
         "type": "string",
         "description": "人格设定 ID",
-        "hint": "用于生成动态生活状态的人格设定。留空则使用当前默认人设。",
+        "hint": "仅在使用 AstrBot 人格或 BotMesh 当前会话不可解析时使用。",
         "_special": "select_persona",
         "default": ""
+    },
+    "persona_source": {
+        "type": "string",
+        "description": "人格来源",
+        "hint": "botmesh_auto=优先使用当前 Bot 与逻辑群的 BotMesh 专属人格，并按群联合生成；不可解析时回退 AstrBot。astrbot=始终沿用原生 Persona。",
+        "options": ["botmesh_auto", "astrbot"],
+        "default": "botmesh_auto"
     },
     "injection_mode": {
         "type": "string",
@@ -57,10 +118,35 @@
     "prompt_template": {
         "type": "text",
         "description": "提示词模板",
-        "hint": "用于生成动态生活状态的提示词模板。内容为空时使用默认提示词。可使用占位符：{date}、{holiday}、{persona}、{history_states}、{extra_requirements}、{timeline_optional_fields}。",
+        "hint": "用于生成动态生活状态的提示词模板。内容为空时使用默认提示词。可使用占位符：{business_date}、{cycle_start}、{cycle_end}、{persona}、{history_states}、{extra_requirements}。",
         "editor_mode": true,
         "editor_language": "markdown",
-        "default": "请根据角色设定，生成该角色在指定日期内的动态生活状态。\n\n日期：{date}\n节日：{holiday}\n状态范围：当天 00:00（含）至次日 00:00（不含）。所有时段均按日期 {date} 当天解释。\n\n角色设定：\n{persona}\n\n强制约束：\n\n1. 只输出一个可被 JSON 解析的对象，不要输出 Markdown、解释、注释或多余文本。\n2. 顶层必须包含 date、schedule_summary、style_summary、timeline 四个字段。date 必须严格等于 \"{date}\"。\n3. timeline 至少包含 3 个时间段，每个时间段中必须包含 time、schedule、outfit 三个字段。\n4. timeline 中的每一项可以按需添加以下可选字段：{timeline_optional_fields}。\n5. time 可以使用 \"凌晨\"、\"早上\"、\"上午\"、\"中午\"、\"下午\"、\"傍晚\"、\"晚上\"、\"深夜\" 这类自然时段，也可以使用 \"08:00-09:00\"、\"23:00-01:00\" 这类具体时间区间。\n6. 跨午夜具体区间只保留当前日期内午夜前的部分。例如 \"23:00-01:00\" 在本状态中仅表示 23:00-24:00。\n\n时段参考映射（左闭右开）：\n\n凌晨：00:00-06:00\n早上：06:00-09:00\n上午：09:00-12:00\n中午：12:00-14:00\n下午：14:00-18:00\n傍晚：18:00-20:00\n晚上：20:00-23:00\n深夜：23:00-24:00\n\n生成要求：\n\n1. 内容应符合角色设定，不要与角色身份、性格、生活方式明显冲突；日程和穿搭保持简洁自然，不要过度夸张。\n2. 生成结果总体上应体现当天不同时间段生活状态的流动感，但不要描述变化过程。\n3. schedule 字段描述该时间段正在进行或持续的生活状态，保持简洁自然，无需过渡说明。\n4. outfit 字段应直接用名词短语描述穿搭，无需使用动作词，即使重复/相同也如实描述。\n\n输出格式必须类似下面的 JSON：\n\n{\n\"date\": \"{date}\",\n\"schedule_summary\": \"当天整体日程的简短描述\",\n\"style_summary\": \"当天整体穿搭或氛围的简短描述\",\n\"timeline\": [\n{\n\"time\": \"上午\",\n\"schedule\": \"这个时间段正在做的事情\",\n\"outfit\": \"这个时间段的穿搭\"\n},\n{\n\"time\": \"下午\",\n\"schedule\": \"这个时间段正在做的事情\",\n\"outfit\": \"这个时间段的穿搭\"\n},\n{\n\"time\": \"晚上\",\n\"schedule\": \"这个时间段正在做的事情\",\n\"outfit\": \"这个时间段的穿搭\"\n}\n]\n}\n\n历史状态：\n{history_states}\n\n额外要求：\n{extra_requirements}"
+        "default": "请根据角色设定，生成该角色在指定业务周期内的动态生活状态。\n\n业务日期：{business_date}\n业务周期：{cycle_start} <= time < {cycle_end}\n\n角色设定：\n{persona}\n\n自然时段按所在地自然日期解释；例如周期从 07:00 开始时，业务日期当天之后的\"凌晨\"是次日 00:00-06:00。\n自然时段条目只对应业务周期内按时间排序的第一个有效片段，如需精确安排周期尾部，请使用具体时间区间（如\"06:00-07:00\"）覆盖。\n\n自然时段参考映射（左闭右开）：\n凌晨：00:00-06:00\n早上：06:00-09:00\n上午：09:00-12:00\n中午：12:00-14:00\n下午：14:00-18:00\n傍晚：18:00-20:00\n晚上：20:00-23:00\n深夜：23:00-24:00\n\n强制约束：\n\n1. 只输出一个可被 JSON 解析的对象，不要输出 Markdown、解释、注释或多余文本。\n2. 顶层必须包含 business_date、schedule_summary、style_summary、timeline 四个字段。business_date 必须严格等于 \"{business_date}\"。\n3. timeline 至少包含 3 个时间段。timeline 中每一项必须包含 time、schedule、outfit 三个字段，可以额外添加 mood、location、note 等字段。\n4. time 可以使用 \"凌晨\"、\"早上\"、\"上午\"、\"中午\"、\"下午\"、\"傍晚\"、\"晚上\"、\"深夜\"，也可以使用 \"08:00-09:00\"、\"23:00-01:00\" 这类具体时间区间。\n\n生成要求：\n\n1. 内容应符合角色设定，不要与角色身份、性格、生活方式明显冲突；日程和穿搭保持简洁自然，不要过度夸张。\n2. 生成结果总体上应体现业务周期内不同时间段生活状态的流动感，但不要描述变化过程。\n3. schedule 字段描述该时间段正在进行或持续的生活状态，保持简洁自然，无需过渡说明。\n4. outfit 字段应直接用名词短语描述穿搭，无需使用动作词，即使重复也如实描述。\n\n输出格式必须类似下面的 JSON：\n\n{\n\"business_date\": \"{business_date}\",\n\"schedule_summary\": \"该业务周期整体日程的简短描述\",\n\"style_summary\": \"该业务周期整体穿搭或氛围的简短描述\",\n\"timeline\": [\n{\n\"time\": \"上午\",\n\"schedule\": \"这个时间段正在做的事情\",\n\"outfit\": \"这个时间段的穿搭\"\n},\n{\n\"time\": \"下午\",\n\"schedule\": \"这个时间段正在做的事情\",\n\"outfit\": \"这个时间段的穿搭\"\n},\n{\n\"time\": \"晚上\",\n\"schedule\": \"这个时间段正在做的事情\",\n\"outfit\": \"这个时间段的穿搭\"\n}\n]\n}\n\n历史状态：\n{history_states}\n\n额外要求：\n{extra_requirements}"
+    },
+    "botmesh_group_prompt_template": {
+        "type": "text",
+        "description": "BotMesh 多 Bot 联合日程提示词",
+        "hint": "一次生成同群所有 Bot，并通过 shared_events 对齐共同活动的客观时间、参与者和内容。可用占位符：{business_date}、{cycle_start}、{cycle_end}、{logical_group_id}、{subjects}、{extra_requirements}。留空使用插件内置模板。",
+        "editor_mode": true,
+        "editor_language": "markdown",
+        "default": ""
+    },
+    "allow_bot_schedule_updates": {
+        "type": "bool",
+        "description": "允许 Bot 临时修改日程",
+        "hint": "开启后，模型可在角色已经明确改变实际行动时调用工具。个人活动只修改自己，共同活动按 BotMesh bot_id 同步到所有参与 Bot。",
+        "default": true
+    },
+    "bot_schedule_update_max_minutes": {
+        "type": "int",
+        "description": "Bot 单次临时日程最长分钟数",
+        "hint": "限制模型一次临时覆盖日程的持续时间，范围 5–720 分钟。",
+        "slider": {
+            "min": 5,
+            "max": 720,
+            "step": 5
+        },
+        "default": 360
     },
     "debug_mode": {
         "type": "bool",
